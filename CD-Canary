@@ -1,0 +1,124 @@
+name: CD - Canary / Blue-Green Deploy
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+env:
+  AZURE_WEBAPP_NAME: your-webapp-name
+  AZURE_RG: your-resource-group
+  AZURE_SLOT: staging
+  HEALTH_URI: /health
+  CANARY_STEPS: "10,30,60,100"    # percent traffic to staging slot over time
+  CANARY_WAIT_SECONDS: "60"       # wait between steps for monitoring
+
+jobs:
+  build-and-package:
+    runs-on: ubuntu-latest
+    outputs:
+      artifact-path: ${{ steps.archive.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build project
+        run: |
+          # adjust build for your project (mvn/gradle/dotnet/npm)
+          ./gradlew assemble || true
+
+      - name: Create artifact zip
+        run: |
+          mkdir -p out
+          zip -r out/app.zip build/libs || zip -r out/app.zip .
+        id: archive
+        continue-on-error: false
+        # expose artifact path
+      - name: Set artifact output
+        id: set-out
+        run: echo "::set-output name=artifact::out/app.zip"
+        # Note: outputs used by next job via job outputs
+
+  canary-deploy:
+    needs: build-and-package
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download artifact (from previous job)
+        run: |
+          cp ${{ needs.build-and-package.outputs['artifact-path'] }} ./app.zip
+        shell: bash
+
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Ensure staging slot exists (idempotent)
+        run: |
+          az webapp deployment slot create \
+            --name $AZURE_WEBAPP_NAME \
+            --resource-group $AZURE_RG \
+            --slot $AZURE_SLOT || echo "slot exists or creation skipped"
+
+      - name: Deploy artifact to staging slot
+        run: |
+          az webapp deployment source config-zip \
+            --resource-group $AZURE_RG \
+            --name $AZURE_WEBAPP_NAME \
+            --slot $AZURE_SLOT \
+            --src ./app.zip
+
+      - name: Wait for staging to be healthy
+        run: |
+          echo "Waiting for staging health..."
+          for i in {1..12}; do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "https://${AZURE_WEBAPP_NAME}-${AZURE_SLOT}.azurewebsites.net${HEALTH_URI}" || echo "000")
+            if [ "$STATUS" = "200" ]; then
+              echo "Staging healthy"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Staging failed health check"; exit 1
+
+      - name: Canary traffic shift
+        id: canary
+        run: |
+          IFS=',' read -ra STEPS <<< "$CANARY_STEPS"
+          for pct in "${STEPS[@]}"; do
+            echo "Shifting $pct% traffic to slot: $AZURE_SLOT"
+            az webapp traffic-routing set --name $AZURE_WEBAPP_NAME --resource-group $AZURE_RG --distribution "{\"$AZURE_SLOT\": $pct}"
+            echo "Waiting ${CANARY_WAIT_SECONDS}s for monitoring after shift to ${pct}%..."
+            sleep ${CANARY_WAIT_SECONDS}
+            # basic health check on production domain; add deeper checks/logging/alert-based gating
+            PROD_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "https://${AZURE_WEBAPP_NAME}.azurewebsites.net${HEALTH_URI}" || echo "000")
+            if [ "$PROD_STATUS" != "200" ]; then
+              echo "Production health degraded after shifting to ${pct}%. Aborting canary."
+              exit 2
+            fi
+          done
+          echo "Canary completed successfully."
+
+      - name: Finalize deployment (optional swap for blue-green)
+        if: success()
+        run: |
+          echo "Performing final slot swap to make staging the new production (preserves staging as previous)."
+          az webapp deployment slot swap --name $AZURE_WEBAPP_NAME --resource-group $AZURE_RG --slot $AZURE_SLOT --target-slot production || true
+          # reset traffic routing
+          az webapp traffic-routing clear --name $AZURE_WEBAPP_NAME --resource-group $AZURE_RG || true
+
+      - name: Notify success
+        if: success()
+        run: echo "Deployment successful. Monitor logs and metrics."
+
+      - name: Notify failure and trigger rollback
+        if: failure()
+        run: |
+          echo "Canary failed. Rolling back traffic immediately to production-only."
+          # revert traffic routing to zero for staging (100% production)
+          az webapp traffic-routing set --name $AZURE_WEBAPP_NAME --resource-group $AZURE_RG --distribution "{}" || true
+          # optionally, swap back if previous swap occurred; here we assume no swap was performed yet
+          echo "Rollback initiated. Notify SRE/Oncall."
